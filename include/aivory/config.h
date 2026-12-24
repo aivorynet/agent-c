@@ -15,12 +15,12 @@ extern "C" {
 #define AIVORY_DEFAULT_BACKEND_URL "wss://api.aivory.net/ws/agent"
 #define AIVORY_DEFAULT_ENVIRONMENT "production"
 #define AIVORY_DEFAULT_SAMPLING_RATE 1.0
-#define AIVORY_DEFAULT_MAX_CAPTURE_DEPTH 10
+#define AIVORY_DEFAULT_MAX_CAPTURE_DEPTH 3
 #define AIVORY_DEFAULT_MAX_STRING_LENGTH 1000
 #define AIVORY_DEFAULT_MAX_COLLECTION_SIZE 100
 #define AIVORY_DEFAULT_HEARTBEAT_INTERVAL 30000 /* ms */
 #define AIVORY_DEFAULT_RECONNECT_DELAY 1000 /* ms */
-#define AIVORY_MAX_RECONNECT_ATTEMPTS 10
+#define AIVORY_MAX_RECONNECT_DELAY 60 /* s */
 #define AIVORY_MAX_STACK_FRAMES 50
 #define AIVORY_MESSAGE_QUEUE_SIZE 100
 
@@ -64,6 +64,13 @@ char *aivory_get_hostname(void);
  * Check if event should be sampled.
  */
 bool aivory_should_sample(const aivory_config_t *config);
+
+/**
+ * Remove secrets before the send. aivory_scrub_text returns a new string.
+ */
+struct json_t;
+char *aivory_scrub_text(const char *text);
+void aivory_scrub_json(struct json_t *value);
 
 #ifdef __cplusplus
 }

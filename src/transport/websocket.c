@@ -5,6 +5,7 @@
 #include "aivory/config.h"
 #include "aivory/types.h"
 
+#include <jansson.h>
 #include <libwebsockets.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +87,9 @@ static void queue_destroy(aivory_queue_t *queue) {
 }
 
 static void queue_push(aivory_queue_t *queue, const char *json) {
+    /* A message that can never be sent would block the queue. */
+    if (strlen(json) > MAX_MESSAGE_SIZE - LWS_PRE) return;
+
     pthread_mutex_lock((pthread_mutex_t *)queue->mutex);
 
     /* If queue is full, remove oldest */
@@ -117,23 +121,16 @@ static void queue_push(aivory_queue_t *queue, const char *json) {
     pthread_mutex_unlock((pthread_mutex_t *)queue->mutex);
 }
 
-static char *queue_pop(aivory_queue_t *queue) {
-    pthread_mutex_lock((pthread_mutex_t *)queue->mutex);
-
-    char *json = NULL;
-    if (queue->head) {
-        aivory_queue_entry_t *entry = queue->head;
-        queue->head = entry->next;
-        if (!queue->head) {
-            queue->tail = NULL;
-        }
-        json = entry->json;
-        free(entry);
-        queue->count--;
+/* Removes the oldest message. */
+static void queue_drop_head(aivory_queue_t *queue) {
+    aivory_queue_entry_t *entry = queue->head;
+    queue->head = entry->next;
+    if (!queue->head) {
+        queue->tail = NULL;
     }
-
-    pthread_mutex_unlock((pthread_mutex_t *)queue->mutex);
-    return json;
+    free(entry->json);
+    free(entry);
+    queue->count--;
 }
 
 static bool queue_has_messages(aivory_queue_t *queue) {
@@ -141,6 +138,17 @@ static bool queue_has_messages(aivory_queue_t *queue) {
     bool has_messages = (queue->count > 0);
     pthread_mutex_unlock((pthread_mutex_t *)queue->mutex);
     return has_messages;
+}
+
+static int ws_send_message(const char *json);
+
+/* Sends the oldest message. It leaves the queue only after it was sent. */
+static void queue_send_head(aivory_queue_t *queue) {
+    pthread_mutex_lock((pthread_mutex_t *)queue->mutex);
+    if (queue->head && (!queue->head->json || ws_send_message(queue->head->json) == 0)) {
+        queue_drop_head(queue);
+    }
+    pthread_mutex_unlock((pthread_mutex_t *)queue->mutex);
 }
 
 /* Build registration message */
@@ -154,7 +162,7 @@ static char *build_register_message(aivory_agent_t *agent) {
         "\"agent_id\":\"%s\","
         "\"hostname\":\"%s\","
         "\"environment\":\"%s\","
-        "\"agent_version\":\"0.1.2\","
+        "\"agent_version\":\"" AIVORY_VERSION_STRING "\","
         "\"runtime\":\"c\","
         "\"runtime_version\":\"C11\","
         "\"platform\":\"%s\","
@@ -226,7 +234,7 @@ static int ws_send_message(const char *json) {
     int written = lws_write(g_connection->wsi, buf + LWS_PRE, len, LWS_WRITE_TEXT);
     free(buf);
 
-    return (written >= 0) ? 0 : -1;
+    return (written >= (int)len) ? 0 : -1;
 }
 
 /* WebSocket callback */
@@ -276,12 +284,14 @@ static int ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                         }
 
                         /* Send queued messages */
-                        char *queued;
-                        while ((queued = queue_pop(&g_connection->queue)) != NULL) {
-                            ws_send_message(queued);
-                            free(queued);
-                        }
+                        lws_callback_on_writable(wsi);
+                    } else if (strstr(msg, "\"heartbeat_ack\"")) {
+                        /* Known message, nothing to do */
                     } else if (strstr(msg, "\"error\"")) {
+                        json_t *answer = json_loads(msg, 0, NULL);
+                        const char *text = json_string_value(json_object_get(json_object_get(answer, "payload"), "message"));
+                        fprintf(stderr, "[AIVory Monitor] Backend error: %s\n", text ? text : "unknown");
+                        json_decref(answer);
                         if (strstr(msg, "auth_error") || strstr(msg, "invalid_api_key")) {
                             fprintf(stderr, "[AIVory Monitor] Authentication failed\n");
                             pthread_mutex_lock(&g_connection->mutex);
@@ -297,16 +307,11 @@ static int ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 
         case LWS_CALLBACK_CLIENT_WRITEABLE:
             if (g_connection && g_connection->authenticated) {
-                /* Send any queued messages */
-                char *json = queue_pop(&g_connection->queue);
-                if (json) {
-                    ws_send_message(json);
-                    free(json);
+                queue_send_head(&g_connection->queue);
 
-                    /* Request another callback if more messages */
-                    if (queue_has_messages(&g_connection->queue)) {
-                        lws_callback_on_writable(wsi);
-                    }
+                /* Request another callback if more messages */
+                if (queue_has_messages(&g_connection->queue)) {
+                    lws_callback_on_writable(wsi);
                 }
             }
             break;
@@ -394,6 +399,26 @@ static int parse_url(const char *url, char *host, int *port, char *path, bool *u
     return 0;
 }
 
+static void pause_100ms(void) {
+    struct timespec ts = { 0, 100 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+}
+
+static void destroy_context(ws_connection_t *conn) {
+    pthread_mutex_lock(&conn->mutex);
+    struct lws_context *ctx = conn->lws_ctx;
+    conn->lws_ctx = NULL;
+    pthread_mutex_unlock(&conn->mutex);
+    if (ctx) lws_context_destroy(ctx);
+}
+
+/* Wakes the service thread. Only the service thread writes to the socket. */
+static void wake_service(void) {
+    pthread_mutex_lock(&g_connection->mutex);
+    if (g_connection->lws_ctx) lws_cancel_service(g_connection->lws_ctx);
+    pthread_mutex_unlock(&g_connection->mutex);
+}
+
 /* WebSocket thread */
 static void *ws_thread_func(void *arg) {
     aivory_agent_t *agent = (aivory_agent_t *)arg;
@@ -431,7 +456,11 @@ static void *ws_thread_func(void *arg) {
                 ctx_info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
             }
 
-            conn->lws_ctx = lws_create_context(&ctx_info);
+            struct lws_context *ctx = lws_create_context(&ctx_info);
+            pthread_mutex_lock(&conn->mutex);
+            conn->lws_ctx = ctx;
+            conn->state = AIVORY_CONN_CONNECTING; /* else the service loop ends at once */
+            pthread_mutex_unlock(&conn->mutex);
             if (!conn->lws_ctx) {
                 fprintf(stderr, "[AIVory Monitor] Failed to create lws context\n");
                 goto reconnect;
@@ -449,16 +478,15 @@ static void *ws_thread_func(void *arg) {
             conn_info.protocol = "aivory-monitor";
 
             if (use_ssl) {
-                conn_info.ssl_connection = LCCSCF_USE_SSL |
-                                          LCCSCF_ALLOW_SELFSIGNED |
-                                          LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK;
+                /* The certificate is checked: the first message contains the API key.
+                 * For a private CA set SSL_CERT_FILE. */
+                conn_info.ssl_connection = LCCSCF_USE_SSL;
             }
 
             struct lws *wsi = lws_client_connect_via_info(&conn_info);
             if (!wsi) {
                 fprintf(stderr, "[AIVory Monitor] Failed to connect\n");
-                lws_context_destroy(conn->lws_ctx);
-                conn->lws_ctx = NULL;
+                destroy_context(conn);
                 goto reconnect;
             }
 
@@ -466,6 +494,10 @@ static void *ws_thread_func(void *arg) {
             time_t last_heartbeat = time(NULL);
             while (!conn->should_stop && conn->state != AIVORY_CONN_DISCONNECTED) {
                 lws_service(conn->lws_ctx, 100);
+
+                if (conn->authenticated && conn->wsi && queue_has_messages(&conn->queue)) {
+                    lws_callback_on_writable(conn->wsi);
+                }
 
                 /* Send heartbeat every 30 seconds */
                 time_t now = time(NULL);
@@ -480,28 +512,30 @@ static void *ws_thread_func(void *arg) {
             }
 
             /* Cleanup */
-            if (conn->lws_ctx) {
-                lws_context_destroy(conn->lws_ctx);
-                conn->lws_ctx = NULL;
-            }
+            destroy_context(conn);
         }
 
 reconnect:
         if (conn->should_stop) break;
 
-        conn->reconnect_attempts++;
-        if (conn->reconnect_attempts > 10) {
-            fprintf(stderr, "[AIVory Monitor] Max reconnect attempts reached\n");
-            break;
-        }
+        pthread_mutex_lock(&conn->mutex);
+        conn->state = AIVORY_CONN_DISCONNECTED;
+        conn->wsi = NULL;
+        conn->authenticated = false;
+        pthread_mutex_unlock(&conn->mutex);
+
+        /* No limit: an agent that gives up during an outage stays silent until the next restart. */
+        if (conn->reconnect_attempts < 7) conn->reconnect_attempts++;
 
         /* Exponential backoff */
-        int delay = 1 << (conn->reconnect_attempts > 6 ? 6 : conn->reconnect_attempts);
+        int delay = 1 << (conn->reconnect_attempts - 1);
+        if (delay > AIVORY_MAX_RECONNECT_DELAY) delay = AIVORY_MAX_RECONNECT_DELAY;
         if (agent->config.debug) {
-            fprintf(stderr, "[AIVory Monitor] Reconnecting in %d seconds (attempt %d)\n",
-                    delay, conn->reconnect_attempts);
+            fprintf(stderr, "[AIVory Monitor] Reconnecting in %d seconds\n", delay);
         }
-        sleep(delay);
+        for (int i = 0; i < delay * 10 && !conn->should_stop; i++) {
+            pause_100ms();
+        }
     }
 
     return NULL;
@@ -544,6 +578,7 @@ void aivory_ws_disconnect(aivory_agent_t *agent) {
     }
 
     g_connection->should_stop = true;
+    wake_service();
     pthread_join(g_connection->thread, NULL);
 
     queue_destroy(&g_connection->queue);
@@ -552,32 +587,30 @@ void aivory_ws_disconnect(aivory_agent_t *agent) {
     g_connection = NULL;
 }
 
+bool aivory_ws_flush(int timeout_ms) {
+    if (!g_connection) {
+        return true;
+    }
+
+    for (int waited = 0; queue_has_messages(&g_connection->queue); waited += 10) {
+        if (waited >= timeout_ms || g_connection->should_stop) {
+            return false;
+        }
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return true;
+}
+
 void aivory_ws_send_exception(aivory_agent_t *agent, const char *json) {
+    (void)agent;
+
     if (!g_connection || !json) {
         return;
     }
 
-    pthread_mutex_lock(&g_connection->mutex);
-    aivory_connection_state_t state = g_connection->state;
-    bool authenticated = g_connection->authenticated;
-    pthread_mutex_unlock(&g_connection->mutex);
-
-    if (state == AIVORY_CONN_AUTHENTICATED && authenticated) {
-        /* Send directly */
-        ws_send_message(json);
-
-        /* Request writable callback for any additional queued messages */
-        if (g_connection->wsi) {
-            lws_callback_on_writable(g_connection->wsi);
-        }
-    } else {
-        /* Queue for later */
-        queue_push(&g_connection->queue, json);
-
-        if (agent->config.debug) {
-            fprintf(stderr, "[AIVory Monitor] Message queued (not authenticated)\n");
-        }
-    }
+    queue_push(&g_connection->queue, json);
+    wake_service();
 }
 
 int aivory_send_breakpoint_hit(aivory_conn_t *conn, const char *breakpoint_id,
@@ -621,24 +654,23 @@ int aivory_send_breakpoint_hit(aivory_conn_t *conn, const char *breakpoint_id,
         return -1;
     }
 
-    pthread_mutex_lock(&g_connection->mutex);
-    aivory_connection_state_t state = g_connection->state;
-    bool authenticated = g_connection->authenticated;
-    pthread_mutex_unlock(&g_connection->mutex);
+    /* Scrub the extra fields. JSON that cannot be parsed is not sent. */
+    json_t *event = json_loads(json, 0, NULL);
+    free(json);
+    if (!event) {
+        return -1;
+    }
+    aivory_scrub_json(json_object_get(event, "payload"));
 
-    if (state == AIVORY_CONN_AUTHENTICATED && authenticated) {
-        /* Send directly */
-        ws_send_message(json);
-
-        /* Request writable callback for any additional queued messages */
-        if (g_connection->wsi) {
-            lws_callback_on_writable(g_connection->wsi);
-        }
-    } else {
-        /* Queue for later */
-        queue_push(&g_connection->queue, json);
+    char *clean = json_dumps(event, JSON_COMPACT);
+    json_decref(event);
+    if (!clean) {
+        return -1;
     }
 
-    free(json);
+    queue_push(&g_connection->queue, clean);
+    wake_service();
+
+    free(clean);
     return 0;
 }

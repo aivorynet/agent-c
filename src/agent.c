@@ -12,6 +12,7 @@
 #include <time.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <jansson.h>
 
 /* Global agent instance */
 static aivory_agent_t g_agent = {0};
@@ -20,6 +21,7 @@ static pthread_mutex_t g_agent_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Forward declarations */
 extern int aivory_ws_connect(aivory_agent_t *agent);
 extern void aivory_ws_disconnect(aivory_agent_t *agent);
+extern bool aivory_ws_flush(int timeout_ms);
 extern void aivory_ws_send_exception(aivory_agent_t *agent, const char *json);
 extern void aivory_install_signal_handlers(aivory_agent_t *agent);
 extern void aivory_uninstall_signal_handlers(void);
@@ -109,7 +111,8 @@ void aivory_shutdown(void) {
     /* Uninstall signal handlers */
     aivory_uninstall_signal_handlers();
 
-    /* Disconnect */
+    /* Send what waits, then disconnect */
+    aivory_ws_flush(AIVORY_DEFAULT_FLUSH_TIMEOUT_MS);
     aivory_ws_disconnect(&g_agent);
 
     /* Free resources */
@@ -125,6 +128,45 @@ void aivory_shutdown(void) {
 
 bool aivory_is_initialized(void) {
     return g_agent.initialized;
+}
+
+static json_t *text_value(const char *text) {
+    json_t *value = json_string(text ? text : "");
+    return value ? value : json_string("[invalid utf-8]");
+}
+
+/* context_json is a JSON object, or the members of one ("\"key\":1"). */
+static json_t *build_context(const char *file, const char *context_json) {
+    json_t *context = json_object();
+    if (file) {
+        json_object_set_new(context, "file", text_value(file));
+    }
+
+    if (context_json && context_json[0] != '\0') {
+        json_t *custom = NULL;
+        const char *start = context_json + strspn(context_json, " \t\r\n");
+        if (*start == '{') {
+            custom = json_loads(context_json, 0, NULL);
+        } else {
+            size_t size = strlen(context_json) + 3;
+            char *wrapped = malloc(size);
+            if (wrapped) {
+                snprintf(wrapped, size, "{%s}", context_json);
+                custom = json_loads(wrapped, 0, NULL);
+                free(wrapped);
+            }
+        }
+
+        /* Text that cannot be parsed cannot be scrubbed, so it is not sent. */
+        if (json_is_object(custom)) {
+            json_object_update(context, custom);
+        } else {
+            json_object_set_new(context, "context_error", json_string("not valid JSON"));
+        }
+        json_decref(custom);
+    }
+
+    return context;
 }
 
 void aivory_capture_error(const char *message, const char *file, int line) {
@@ -152,47 +194,48 @@ void aivory_capture_error_with_context(const char *message, const char *file, in
     char timestamp[32];
     strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
 
-    /* Build JSON */
-    char *json = malloc(65536);
-    if (!json) {
-        free(backtrace);
-        free(fingerprint);
-        return;
+    /* Build JSON. jansson escapes the values. */
+    pthread_mutex_lock(&g_agent_mutex);
+    json_t *context = build_context(NULL, g_agent.custom_context);
+    json_t *user = g_agent.user_json ? json_loads(g_agent.user_json, 0, NULL) : NULL;
+    pthread_mutex_unlock(&g_agent_mutex);
+    if (user) {
+        json_object_set_new(context, "user", user);
+    }
+    json_t *own = build_context(file, context_json);
+    json_object_update(context, own);
+    json_decref(own);
+    aivory_scrub_json(context);
+
+    char *clean = aivory_scrub_text(message);
+
+    json_t *frames = backtrace ? json_loads(backtrace, 0, NULL) : NULL;
+
+    /* The program tells us the place of the first frame. */
+    json_t *top = json_array_get(frames, 0);
+    if (top && file) {
+        json_object_set_new(top, "file_path", text_value(file));
+        json_object_set_new(top, "line_number", json_integer(line));
     }
 
-    int len = snprintf(json, 65536,
-        "{"
-        "\"type\":\"exception\","
-        "\"payload\":{"
-        "\"id\":\"%s\","
-        "\"exception_type\":\"Error\","
-        "\"message\":\"%s\","
-        "\"fingerprint\":\"%s\","
-        "\"stack_trace\":%s,"
-        "\"local_variables\":{},"
-        "\"context\":{%s%s%s%s},"
-        "\"captured_at\":\"%s\","
-        "\"agent_id\":\"%s\","
-        "\"environment\":\"%s\","
-        "\"runtime_info\":{"
-        "\"runtime\":\"c\","
-        "\"platform\":\"%s\","
-        "\"arch\":\"%s\""
-        "}"
-        "},"
-        "\"timestamp\":%ld"
-        "}",
-        g_agent.agent_id,
-        message ? message : "",
-        fingerprint ? fingerprint : "",
-        backtrace ? backtrace : "[]",
-        file ? "\"file\":\"" : "",
-        file ? file : "",
-        file ? "\"," : "",
-        context_json ? context_json : "",
-        timestamp,
-        g_agent.agent_id,
-        g_agent.config.environment,
+    json_t *payload = json_object();
+    json_object_set_new(payload, "id", text_value(g_agent.agent_id));
+    json_object_set_new(payload, "exception_type", json_string("Error"));
+    json_object_set_new(payload, "message", text_value(clean));
+    json_object_set_new(payload, "fingerprint", text_value(fingerprint));
+    json_object_set_new(payload, "stack_trace", frames ? frames : json_array());
+    if (file) {
+        json_object_set_new(payload, "file_path", text_value(file));
+        json_object_set_new(payload, "line_number", json_integer(line));
+    }
+    json_object_set_new(payload, "local_variables", json_object());
+    json_object_set_new(payload, "context", context);
+    json_object_set_new(payload, "captured_at", json_string(timestamp));
+    json_object_set_new(payload, "agent_id", text_value(g_agent.agent_id));
+    json_object_set_new(payload, "environment", text_value(g_agent.config.environment));
+    json_object_set_new(payload, "runtime_info", json_pack("{s:s, s:s, s:s}",
+        "runtime", "c",
+        "platform",
 #ifdef __linux__
         "linux",
 #elif __APPLE__
@@ -202,25 +245,37 @@ void aivory_capture_error_with_context(const char *message, const char *file, in
 #else
         "unknown",
 #endif
+        "arch",
 #ifdef __x86_64__
-        "x86_64",
+        "x86_64"
 #elif __aarch64__
-        "arm64",
+        "arm64"
 #elif __i386__
-        "x86",
+        "x86"
 #else
-        "unknown",
+        "unknown"
 #endif
-        (long)time(NULL) * 1000
-    );
+    ));
 
-    if (len > 0 && len < 65536) {
+    json_t *event = json_object();
+    json_object_set_new(event, "type", json_string("exception"));
+    json_object_set_new(event, "payload", payload);
+    json_object_set_new(event, "timestamp", json_integer((json_int_t)now * 1000));
+
+    char *json = json_dumps(event, JSON_COMPACT);
+    if (json) {
         aivory_ws_send_exception(&g_agent, json);
     }
 
     free(json);
+    json_decref(event);
+    free(clean);
     free(backtrace);
     free(fingerprint);
+}
+
+bool aivory_flush(int timeout_ms) {
+    return aivory_ws_flush(timeout_ms < 0 ? AIVORY_DEFAULT_FLUSH_TIMEOUT_MS : timeout_ms);
 }
 
 void aivory_set_context(const char *context_json) {
@@ -236,31 +291,15 @@ void aivory_set_user(const char *user_id, const char *email, const char *usernam
     pthread_mutex_lock(&g_agent_mutex);
 
     free(g_agent.user_json);
+    g_agent.user_json = NULL;
 
     if (user_id || email || username) {
-        char *json = malloc(1024);
-        if (json) {
-            int len = snprintf(json, 1024, "{");
-            if (user_id) {
-                len += snprintf(json + len, 1024 - len, "\"id\":\"%s\",", user_id);
-            }
-            if (email) {
-                len += snprintf(json + len, 1024 - len, "\"email\":\"%s\",", email);
-            }
-            if (username) {
-                len += snprintf(json + len, 1024 - len, "\"username\":\"%s\",", username);
-            }
-            /* Remove trailing comma */
-            if (json[len - 1] == ',') {
-                json[len - 1] = '}';
-            } else {
-                json[len] = '}';
-                json[len + 1] = '\0';
-            }
-            g_agent.user_json = json;
-        }
-    } else {
-        g_agent.user_json = NULL;
+        json_t *user = json_object();
+        if (user_id) json_object_set_new(user, "id", text_value(user_id));
+        if (email) json_object_set_new(user, "email", text_value(email));
+        if (username) json_object_set_new(user, "username", text_value(username));
+        g_agent.user_json = json_dumps(user, JSON_COMPACT);
+        json_decref(user);
     }
 
     pthread_mutex_unlock(&g_agent_mutex);

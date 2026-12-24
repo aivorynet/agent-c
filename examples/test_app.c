@@ -17,7 +17,7 @@
 #include <signal.h>
 #include <unistd.h>
 
-#include "aivory/agent.h"
+#include "aivory/monitor.h"
 
 typedef struct {
     char user_id[64];
@@ -44,7 +44,7 @@ void test_manual_error(int iteration) {
     printf("Local variables: test_var=%s, count=%d\n", test_var, count);
 
     // Report a manual error
-    aivory_report_error("TestError", "Manual test error", NULL);
+    aivory_capture_error("Manual test error", __FILE__, __LINE__);
 }
 
 void test_signal_error(int iteration) {
@@ -56,7 +56,7 @@ void test_signal_error(int iteration) {
     printf("In a real scenario, accessing NULL would trigger SIGSEGV\n");
 
     // Report simulated error
-    aivory_report_error("SIGSEGV", "Simulated segmentation fault", NULL);
+    aivory_capture_error("Simulated segmentation fault", __FILE__, __LINE__);
 }
 
 void test_abort_error(int iteration) {
@@ -67,7 +67,7 @@ void test_abort_error(int iteration) {
     printf("In a real scenario, failed assertion would trigger SIGABRT\n");
 
     // Report simulated error
-    aivory_report_error("SIGABRT", "Simulated abort from assertion failure", NULL);
+    aivory_capture_error("Simulated abort from assertion failure", __FILE__, __LINE__);
 }
 
 int main(int argc, char* argv[]) {
@@ -76,12 +76,8 @@ int main(int argc, char* argv[]) {
     printf("===========================================\n");
 
     // Initialize the agent
-    aivory_config_t config = {
-        .api_key = getenv("AIVORY_API_KEY") ? getenv("AIVORY_API_KEY") : "test-key-123",
-        .backend_url = getenv("AIVORY_BACKEND_URL") ? getenv("AIVORY_BACKEND_URL") : "ws://localhost:19999/api/monitor/agent/v1",
-        .environment = getenv("AIVORY_ENVIRONMENT") ? getenv("AIVORY_ENVIRONMENT") : "development",
-        .debug = getenv("AIVORY_DEBUG") && strcmp(getenv("AIVORY_DEBUG"), "true") == 0
-    };
+    // Reads AIVORY_API_KEY, AIVORY_BACKEND_URL and AIVORY_ENVIRONMENT
+    aivory_config_t config = aivory_config_default();
 
     if (aivory_init(&config) != 0) {
         fprintf(stderr, "Failed to initialize AIVory agent\n");

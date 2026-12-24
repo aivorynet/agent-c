@@ -36,9 +36,9 @@ extern "C" {
 
 /* Version */
 #define AIVORY_VERSION_MAJOR 0
-#define AIVORY_VERSION_MINOR 1
-#define AIVORY_VERSION_PATCH 2
-#define AIVORY_VERSION_STRING "0.1.2"
+#define AIVORY_VERSION_MINOR 2
+#define AIVORY_VERSION_PATCH 0
+#define AIVORY_VERSION_STRING "0.2.0"
 
 /* Forward declarations */
 typedef struct aivory_config aivory_config_t;
@@ -151,6 +151,16 @@ void aivory_set_user(const char *user_id, const char *email, const char *usernam
  * Clears user information.
  */
 void aivory_clear_user(void);
+
+#define AIVORY_DEFAULT_FLUSH_TIMEOUT_MS 3000
+
+/**
+ * Waits until each queued event is sent. Do not call it from a signal handler.
+ *
+ * @param timeout_ms Longest wait; a negative value means the default of 3 s
+ * @return false when the time is over first
+ */
+bool aivory_flush(int timeout_ms);
 
 /**
  * Sends a breakpoint hit event.

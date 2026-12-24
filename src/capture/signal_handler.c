@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Original signal handlers */
@@ -57,6 +58,15 @@ static void signal_handler(int sig, siginfo_t *info, void *context) {
     }
     g_handling_signal = 1;
 
+    /* The capture below needs malloc and locks. When the crash happened inside of them,
+     * this handler waits for ever. SIGALRM then ends the process after 3 seconds. */
+    sigset_t alarm_set;
+    signal(SIGALRM, SIG_DFL);
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alarm_set, NULL);
+    alarm(3);
+
     if (g_agent_ref && g_agent_ref->initialized) {
         /* Capture backtrace */
         char *backtrace = aivory_capture_backtrace(2);
@@ -70,7 +80,7 @@ static void signal_handler(int sig, siginfo_t *info, void *context) {
         strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
 
         /* Build minimal JSON (signal-safe) */
-        char json[8192];
+        static char json[40000]; /* a backtrace has up to 32 KB */
         int len = snprintf(json, sizeof(json),
             "{"
             "\"type\":\"exception\","
@@ -136,6 +146,8 @@ static void signal_handler(int sig, siginfo_t *info, void *context) {
         free(fingerprint);
     }
 
+    alarm(0);
+
     /* Restore original handler and re-raise */
     struct sigaction *original = NULL;
     switch (sig) {
@@ -177,6 +189,9 @@ void aivory_install_signal_handlers(aivory_agent_t *agent) {
 }
 
 void aivory_uninstall_signal_handlers(void) {
+    /* Nothing installed: do not overwrite the handlers of the program */
+    if (!g_agent_ref) return;
+
     /* Restore original handlers */
     sigaction(SIGSEGV, &g_original_sigsegv, NULL);
     sigaction(SIGABRT, &g_original_sigabrt, NULL);

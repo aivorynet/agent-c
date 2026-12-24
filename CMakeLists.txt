@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-project(aivory-monitor VERSION 0.1.2 LANGUAGES C)
+project(aivory-monitor VERSION 0.2.0 LANGUAGES C)
 set(PROJECT_HOMEPAGE_URL "https://aivory.net/monitor/")
 
 # Options
 option(AIVORY_BUILD_SHARED "Build shared library" ON)
 option(AIVORY_BUILD_STATIC "Build static library" ON)
 option(AIVORY_BUILD_EXAMPLES "Build examples" OFF)
+option(AIVORY_BUILD_TESTS "Build tests" OFF)
 
 # Find dependencies
 find_package(PkgConfig REQUIRED)
@@ -20,6 +21,7 @@ set(AIVORY_SOURCES
     src/agent.c
     src/capture/signal_handler.c
     src/capture/backtrace.c
+    src/capture/scrub.c
     src/transport/websocket.c
 )
 
@@ -95,7 +97,16 @@ if(AIVORY_BUILD_STATIC)
     )
 endif()
 
+# Tests: python3 tests/run_reliability.py <build dir>/test_reliability
+if(AIVORY_BUILD_TESTS)
+    add_executable(test_reliability tests/test_reliability.c)
+    target_link_libraries(test_reliability aivory-monitor-static)
+endif()
+
 # Examples
 if(AIVORY_BUILD_EXAMPLES)
-    add_subdirectory(examples)
+    foreach(example test_app contract)
+        add_executable(${example} examples/${example}.c)
+        target_link_libraries(${example} aivory-monitor-static)
+    endforeach()
 endif()

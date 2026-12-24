@@ -75,6 +75,16 @@ static void extract_function_info(const char *symbol, char **func_name, char **f
                 }
             }
             *offset = (int)strtol(plus + 1, NULL, 0);
+            /* No name (a static function or no -rdynamic): "module+0x123" is the input of addr2line. */
+            if (name_len == 0 && *file_path) {
+                const char *slash = strrchr(*file_path, '/');
+                const char *module = slash ? slash + 1 : *file_path;
+                size_t size = strlen(module) + (rparen - plus) + 1;
+                *func_name = malloc(size);
+                if (*func_name) {
+                    snprintf(*func_name, size, "%s%.*s", module, (int)(rparen - plus), plus);
+                }
+            }
         } else {
             size_t name_len = rparen - lparen - 1;
             if (name_len > 0) {
@@ -140,9 +150,12 @@ char *aivory_capture_backtrace(int skip) {
 
         free(escaped_name);
 
-        if (written > 0) {
-            json_len += written;
+        if (written < 0 || written >= MAX_JSON_SIZE - json_len - 2) {
+            /* No space: end the list without this frame */
+            if (frame_count > 0) json_len--;
+            break;
         }
+        json_len += written;
 
         frame_count++;
     }
@@ -184,9 +197,12 @@ char *aivory_capture_backtrace(int skip) {
             free(func_name);
             free(file_path);
 
-            if (written > 0) {
-                json_len += written;
+            if (written < 0 || written >= MAX_JSON_SIZE - json_len - 2) {
+                /* No space: end the list without this frame */
+                if (actual_frames > 0) json_len--;
+                break;
             }
+            json_len += written;
 
             actual_frames++;
         }
